@@ -57,6 +57,7 @@ from freefall.capture.ring import FrameRing  # noqa: E402
 from freefall.clock import SessionClock  # noqa: E402
 from freefall.config import load_config  # noqa: E402
 from freefall.decide import get_decider  # noqa: E402
+from freefall.draw import ALL_DRAW_VERBS  # noqa: E402
 from freefall.providers import get_provider  # noqa: E402
 from freefall.providers._http import aclose_all, client as http_client  # noqa: E402
 from freefall.providers.gemini_live import GeminiLiveSession, LiveSessionConfig  # noqa: E402
@@ -544,6 +545,17 @@ class WarmBrainRunner:
 
         exec_backend = make_input_backend(live)
         executor = Executor(exec_backend, clock, killswitch, live=live)
+        orig_execute = executor.execute
+
+        def _exec_with_draw(cmd, frame=None):
+            res = orig_execute(cmd, frame)
+            if cmd.verb in ALL_DRAW_VERBS:
+                fw = int(frame.width) if frame is not None else 0
+                fh = int(frame.height) if frame is not None else 0
+                self.events.put(("draw_cmd", (cmd.verb, dict(cmd.args), fw, fh)))
+            return res
+
+        executor.execute = _exec_with_draw  # type: ignore[method-assign]
         loop = asyncio.get_running_loop()
 
         def capture_lost() -> None:
@@ -632,7 +644,26 @@ class WarmBrainRunner:
                 out(f"warning: {monitor.error}")
             request = tasks.add(task_text, activate=True)
             brain.note_task_id = request.id
-            result = await brain.run(task_text)
+            run_prompt = task_text
+            lower_task = task_text.lower()
+            draw_intent = any(
+                w in lower_task
+                for w in ("draw", "sketch", "doodle", "annotate", "highlight", "circle", "arrow")
+            )
+            explicit_app = any(
+                app in lower_task
+                for app in ("paint", "mspaint", "photoshop", "figma", "gimp", "krita", "canva", "excalidraw", "whiteboard")
+            )
+            if draw_intent and not explicit_app:
+                run_prompt = (
+                    f"{task_text}\n\n"
+                    "[Overlay drawing instructions: Draw directly on the screen overlay using your "
+                    "draw commands (stroke, pen, circle, ellipse, line, arrow, box, clear) "
+                    "with normalized 0-1000 coordinates. Prefer smooth strokes, circles, ellipses, "
+                    "and lines without text labels when sketching pictures or shapes. "
+                    "Do NOT ask to open Paint or a drawing app. Compose the full drawing cleanly and finish with `done`.]"
+                )
+            result = await brain.run(run_prompt)
             if result.status == "done":
                 tasks.done(request.id)
             out(f"result: {result.status} after {result.turns} turn(s), {result.commands} command(s): {result.summary}")
@@ -695,6 +726,387 @@ class TargetOverlay:
         self._hide_after = self.root.after(1800, self.win.withdraw)
 
 
+class ScreenDrawOverlay:
+    """Full-screen click-through, capture-excluded overlay for Freefall draw commands."""
+
+    _COLOR_MAP: dict[str, str] = {
+        "red": "#ef4444",
+        "orange": "#f97316",
+        "coral": "#ea6944",
+        "amber": "#f59e0b",
+        "yellow": "#eab308",
+        "green": "#22c55e",
+        "teal": "#14b8a6",
+        "cyan": "#06b6d4",
+        "blue": "#3b82f6",
+        "indigo": "#6366f1",
+        "purple": "#a855f7",
+        "magenta": "#ec4899",
+        "pink": "#f472b6",
+        "white": "#f8fafc",
+        "gray": "#94a3b8",
+        "grey": "#94a3b8",
+        "black": "#0f172a",
+    }
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.bg_key = "#010101"
+        self.win.configure(bg=self.bg_key)
+        self.win.attributes("-transparentcolor", self.bg_key)
+        self.sw = max(1, self.root.winfo_screenwidth())
+        self.sh = max(1, self.root.winfo_screenheight())
+        self.win.geometry(f"{self.sw}x{self.sh}+0+0")
+        self.canvas = tk.Canvas(
+            self.win,
+            width=self.sw,
+            height=self.sh,
+            bg=self.bg_key,
+            highlightthickness=0,
+        )
+        self.canvas.pack()
+        make_click_through(self.win)
+        exclude_from_capture(self.win)
+        self.win.withdraw()
+        self._records: list[dict[str, Any]] = []
+        self._ephemeral_after: str | None = None
+
+    def _sync_screen_size(self) -> tuple[int, int]:
+        sw = max(1, self.root.winfo_screenwidth())
+        sh = max(1, self.root.winfo_screenheight())
+        if sw != self.sw or sh != self.sh:
+            self.sw, self.sh = sw, sh
+            self.win.geometry(f"{sw}x{sh}+0+0")
+            self.canvas.configure(width=sw, height=sh)
+        return sw, sh
+
+    @classmethod
+    def _resolve_color(cls, raw: object, default: str = "#ea6944") -> str:
+        if not raw:
+            return default
+        s = str(raw).strip().lower()
+        if s in cls._COLOR_MAP:
+            return cls._COLOR_MAP[s]
+        if s.startswith("#"):
+            hx = s[:7] if len(s) >= 7 else s
+            if hx == "#010101":
+                return "#0f172a"
+            if len(hx) in (4, 7):
+                return hx
+        return default
+
+    def _cancel_timer(self) -> None:
+        if self._ephemeral_after is not None:
+            try:
+                self.root.after_cancel(self._ephemeral_after)
+            except Exception:
+                pass
+            self._ephemeral_after = None
+
+    def clear(self) -> None:
+        self._cancel_timer()
+        self._records.clear()
+        self.canvas.delete("all")
+        self.win.withdraw()
+
+    def _clear_ephemeral(self) -> None:
+        self._ephemeral_after = None
+        kept: list[dict[str, Any]] = []
+        for rec in self._records:
+            if rec["keep"]:
+                kept.append(rec)
+            else:
+                for item_id in rec["items"]:
+                    self.canvas.delete(item_id)
+        self._records = kept
+        if not self._records:
+            self.win.withdraw()
+
+    def _delete_record(self, rec: dict[str, Any]) -> None:
+        for item_id in rec["items"]:
+            self.canvas.delete(item_id)
+
+    def _delete_by_id(self, obj_id: str) -> None:
+        remaining: list[dict[str, Any]] = []
+        for rec in self._records:
+            if rec["id"] == obj_id:
+                self._delete_record(rec)
+            else:
+                remaining.append(rec)
+        self._records = remaining
+        if not self._records:
+            self._cancel_timer()
+            self.win.withdraw()
+
+    def _erase_box(self, x1: float, y1: float, x2: float, y2: float) -> None:
+        remaining: list[dict[str, Any]] = []
+        for rec in self._records:
+            rx1, ry1, rx2, ry2 = rec["bbox"]
+            overlaps = not (rx2 < x1 or rx1 > x2 or ry2 < y1 or ry1 > y2)
+            if overlaps:
+                self._delete_record(rec)
+            else:
+                remaining.append(rec)
+        self._records = remaining
+        if not self._records:
+            self._cancel_timer()
+            self.win.withdraw()
+
+    def _draw_pill_label(
+        self,
+        x: float,
+        y: float,
+        text: str,
+        border_color: str,
+        *,
+        sw: int,
+        sh: int,
+        anchor_center: bool = False,
+        font_size: int = 10,
+        max_w: int = 380,
+    ) -> tuple[list[int], tuple[float, float, float, float]]:
+        tid = self.canvas.create_text(
+            int(round(x)),
+            int(round(y)),
+            text=text,
+            fill="#f8fafc",
+            font=("Segoe UI", font_size, "bold"),
+            width=max_w,
+            anchor=tk.CENTER if anchor_center else tk.NW,
+        )
+        bx1, by1, bx2, by2 = self.canvas.bbox(tid) or (x, y, x + 60, y + 20)
+        pad_x, pad_y = 10, 5
+        px1 = max(4.0, bx1 - pad_x)
+        py1 = max(4.0, by1 - pad_y)
+        px2 = min(float(sw - 4), bx2 + pad_x)
+        py2 = min(float(sh - 4), by2 + pad_y)
+        dx = px1 - (bx1 - pad_x)
+        dy = py1 - (by1 - pad_y)
+        if dx or dy:
+            self.canvas.move(tid, dx, dy)
+            bx1, by1, bx2, by2 = self.canvas.bbox(tid) or (px1, py1, px2, py2)
+            px1, py1, px2, py2 = bx1 - pad_x, by1 - pad_y, bx2 + pad_x, by2 + pad_y
+        bg_items_before = set(self.canvas.find_all())
+        draw_rounded_pill(
+            self.canvas,
+            px1,
+            py1,
+            px2,
+            py2,
+            10,
+            fill="#181a20",
+            outline=border_color,
+        )
+        pill_ids = [i for i in self.canvas.find_all() if i not in bg_items_before]
+        self.canvas.tag_raise(tid)
+        return [*pill_ids, tid], (px1, py1, px2, py2)
+
+    def handle_command(self, verb: str, args: dict[str, Any], frame_w: int, frame_h: int) -> None:
+        if verb == "clear":
+            self.clear()
+            return
+
+        sw, sh = self._sync_screen_size()
+        sx = (sw / frame_w) if frame_w > 0 else (sw / 1000.0)
+        sy = (sh / frame_h) if frame_h > 0 else (sh / 1000.0)
+        sr = min(sx, sy)
+
+        if verb == "erase":
+            if "id" in args:
+                self._delete_by_id(str(args["id"]))
+            elif all(k in args for k in ("x", "y", "w", "h")):
+                ex1 = float(args["x"]) * sx
+                ey1 = float(args["y"]) * sy
+                ex2 = ex1 + float(args["w"]) * sx
+                ey2 = ey1 + float(args["h"]) * sy
+                self._erase_box(ex1, ey1, ex2, ey2)
+            return
+
+        obj_id = str(args["id"]) if args.get("id") is not None else None
+        if obj_id:
+            self._delete_by_id(obj_id)
+
+        keep = bool(args.get("keep", False))
+        color = self._resolve_color(args.get("color"), "#ea6944")
+        width_raw = args.get("width")
+        line_w = max(2, int(round(float(width_raw) * max(1.0, sr * 0.65)))) if width_raw is not None else 4
+        items: list[int] = []
+        bboxes: list[tuple[float, float, float, float]] = []
+
+        def _add_label(lx: float, ly: float, text: str) -> None:
+            l_items, l_box = self._draw_pill_label(lx, max(6.0, ly), text, color, sw=sw, sh=sh, font_size=9)
+            items.extend(l_items)
+            bboxes.append(l_box)
+
+        if verb in ("box", "highlight", "ellipse"):
+            x1 = float(args.get("x", 0)) * sx
+            y1 = float(args.get("y", 0)) * sy
+            x2 = x1 + max(4.0, float(args.get("w", 20)) * sx)
+            y2 = y1 + max(4.0, float(args.get("h", 20)) * sy)
+            if verb == "ellipse":
+                items.append(self.canvas.create_oval(x1, y1, x2, y2, outline=color, width=line_w))
+            elif verb == "highlight":
+                items.append(
+                    self.canvas.create_rectangle(
+                        x1, y1, x2, y2, outline=color, width=max(3, line_w), fill=color, stipple="gray25"
+                    )
+                )
+            else:
+                items.append(self.canvas.create_rectangle(x1, y1, x2, y2, outline=color, width=line_w))
+            bboxes.append((x1, y1, x2, y2))
+            if args.get("label"):
+                _add_label(x1, y1 - 28, str(args["label"]))
+
+        elif verb == "circle":
+            cx = float(args.get("x", 0)) * sx
+            cy = float(args.get("y", 0)) * sy
+            rr = max(3.0, float(args.get("r", 12)) * sr)
+            items.append(self.canvas.create_oval(cx - rr, cy - rr, cx + rr, cy + rr, outline=color, width=line_w))
+            bboxes.append((cx - rr, cy - rr, cx + rr, cy + rr))
+            if args.get("label"):
+                _add_label(max(6.0, cx - rr), cy - rr - 28, str(args["label"]))
+
+        elif verb in ("line", "arrow"):
+            px1 = float(args.get("x1", 0)) * sx
+            py1 = float(args.get("y1", 0)) * sy
+            px2 = float(args.get("x2", 0)) * sx
+            py2 = float(args.get("y2", 0)) * sy
+            kw: dict[str, Any] = {
+                "fill": color,
+                "width": max(3, line_w) if verb == "arrow" else line_w,
+                "capstyle": tk.ROUND,
+                "joinstyle": tk.ROUND,
+            }
+            if verb == "arrow":
+                kw["arrow"] = tk.LAST
+                kw["arrowshape"] = (14, 18, 6)
+            items.append(self.canvas.create_line(px1, py1, px2, py2, **kw))
+            bboxes.append((min(px1, px2), min(py1, py2), max(px1, px2), max(py1, py2)))
+            if args.get("label"):
+                _add_label((px1 + px2) / 2.0, min(py1, py2) - 28, str(args["label"]))
+
+        elif verb == "stroke":
+            raw_pts = args.get("pts") or []
+            flat: list[float] = []
+            xs: list[float] = []
+            ys: list[float] = []
+            for pt in raw_pts:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    px, py = float(pt[0]) * sx, float(pt[1]) * sy
+                    flat.extend((px, py))
+                    xs.append(px)
+                    ys.append(py)
+            if len(flat) >= 4:
+                items.append(
+                    self.canvas.create_line(
+                        *flat,
+                        fill=color,
+                        width=line_w,
+                        smooth=len(xs) >= 3,
+                        capstyle=tk.ROUND,
+                        joinstyle=tk.ROUND,
+                    )
+                )
+                bboxes.append((min(xs), min(ys), max(xs), max(ys)))
+                if args.get("label"):
+                    _add_label(xs[0], min(ys) - 28, str(args["label"]))
+
+        elif verb in ("pen", "marker"):
+            cur_x = float(args.get("x", 0))
+            cur_y = float(args.get("y", 0))
+            pts: list[tuple[float, float]] = [(cur_x * sx, cur_y * sy)]
+            for step in args.get("moves") or []:
+                if isinstance(step, (list, tuple)) and len(step) >= 2:
+                    cur_x += float(step[0])
+                    cur_y += float(step[1])
+                    pts.append((cur_x * sx, cur_y * sy))
+            if len(pts) >= 2:
+                flat = [coord for p in pts for coord in p]
+                stroke_w = max(7, line_w) if (verb == "marker" and width_raw is None) else line_w
+                items.append(
+                    self.canvas.create_line(
+                        *flat,
+                        fill=color,
+                        width=stroke_w,
+                        smooth=len(pts) >= 3,
+                        capstyle=tk.ROUND,
+                        joinstyle=tk.ROUND,
+                    )
+                )
+                xs = [p[0] for p in pts]
+                ys = [p[1] for p in pts]
+                bboxes.append((min(xs), min(ys), max(xs), max(ys)))
+                if args.get("label"):
+                    _add_label(xs[0], min(ys) - 28, str(args["label"]))
+
+        elif verb == "step":
+            cx = float(args.get("x", 0)) * sx
+            cy = float(args.get("y", 0)) * sy
+            n = str(args.get("n", 1))
+            r = 14.0
+            items.append(self.canvas.create_oval(cx - r, cy - r, cx + r, cy + r, fill=color, outline="#f8fafc", width=2))
+            items.append(self.canvas.create_text(cx, cy, text=n, fill="#ffffff", font=("Segoe UI", 10, "bold")))
+            bboxes.append((cx - r, cy - r, cx + r, cy + r))
+            if args.get("label"):
+                _add_label(cx + r + 8, cy - 12, str(args["label"]))
+
+        elif verb in ("label", "text", "card"):
+            px = float(args.get("x", 40)) * sx
+            py = float(args.get("y", 40)) * sy
+            txt = str(args.get("text", "")).strip()
+            if txt:
+                p_items, p_box = self._draw_pill_label(
+                    px,
+                    py,
+                    txt,
+                    color,
+                    sw=sw,
+                    sh=sh,
+                    font_size=10 if verb != "card" else 11,
+                    max_w=420 if verb == "card" else 340,
+                )
+                items.extend(p_items)
+                bboxes.append(p_box)
+
+        elif verb == "answer":
+            txt = str(args.get("text", "")).strip()
+            if txt:
+                has_xy = "x" in args and "y" in args
+                ax = float(args["x"]) * sx if has_xy else sw / 2.0
+                ay = float(args["y"]) * sy if has_xy else 176.0
+                p_items, p_box = self._draw_pill_label(
+                    ax,
+                    ay,
+                    txt,
+                    color,
+                    sw=sw,
+                    sh=sh,
+                    anchor_center=not has_xy,
+                    font_size=11,
+                    max_w=480,
+                )
+                items.extend(p_items)
+                bboxes.append(p_box)
+
+        if not items:
+            return
+
+        x1 = min(b[0] for b in bboxes) - line_w
+        y1 = min(b[1] for b in bboxes) - line_w
+        x2 = max(b[2] for b in bboxes) + line_w
+        y2 = max(b[3] for b in bboxes) + line_w
+        self._records.append({"id": obj_id, "keep": keep, "items": items, "bbox": (x1, y1, x2, y2)})
+
+        self.win.deiconify()
+        self.win.lift()
+        if not keep:
+            self._cancel_timer()
+            self._ephemeral_after = self.root.after(15000, self._clear_ephemeral)
+
+
 class SkydiveCompanion:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -714,6 +1126,7 @@ class SkydiveCompanion:
 
         exclude_from_capture(self.root)
         self.overlay = TargetOverlay(self.root)
+        self.draw_overlay = ScreenDrawOverlay(self.root)
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.runner = WarmBrainRunner(self.events)
         self.vad = SileroSpeechDetector() if SILERO_PATH.is_file() else None
@@ -787,6 +1200,7 @@ class SkydiveCompanion:
                 mic_menu.add_radiobutton(label=lbl, variable=self.mic_var, value=lbl)
             self.menu.add_cascade(label="Microphone", menu=mic_menu)
         self.menu.add_separator()
+        self.menu.add_command(label="Clear screen drawings", command=lambda: self.draw_overlay.clear())
         self.menu.add_command(label="Toggle Always-On: Ctrl+Shift+Space", state=tk.DISABLED)
         self.menu.add_command(label="Stop immediately: Ctrl+Shift+X / Esc x2", state=tk.DISABLED)
         self.menu.add_separator()
@@ -1230,6 +1644,9 @@ class SkydiveCompanion:
                     self._set_state("thinking", "Thinking", f'"{str(text)[:36]}" ({stt_ms} ms)')
                 elif kind == "line":
                     self._handle_line(str(payload))
+                elif kind == "draw_cmd":
+                    verb, args, fw, fh = payload  # type: ignore[misc]
+                    self.draw_overlay.handle_command(str(verb), dict(args), int(fw), int(fh))
                 elif kind == "confirm":
                     self._set_state("paused", "Confirm?", "Allow or Deny")
                     self._show_confirm(str(payload))
