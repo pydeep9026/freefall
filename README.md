@@ -171,6 +171,10 @@ flowchart LR
 
 ## Windows Voice Companion UI
 
+<p align="center">
+  <img src="assets/freefall-windows-companion.png" alt="Freefall Windows Companion UI: floating Listening pill with voice-reactive rings and live transcript alongside the click-through desktop target overlay." width="560">
+</p>
+
 This fork adds a voice-first Windows companion in [clients/windows/companion/](clients/windows/companion/README.md) alongside a Windows shortcut prompt fix in `src/freefall/brain/prompt.py`:
 
 - **Skydive-style floating pill & states:** Draggable, always-on-top dark capsule pill + coral teardrop icon (`Idle`, voice-reactive `Listening` rings, `Thinking` shimmer, `Working`, `Paused`, `Error` shake, and `Done` checkmark), hidden from screen capture (`WDA_EXCLUDEFROMCAPTURE`).

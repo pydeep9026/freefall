@@ -1,5 +1,9 @@
 # Freefall Windows Companion UI
 
+<p align="center">
+  <img src="../../../assets/freefall-windows-companion.png" alt="Freefall Windows Companion UI: floating Listening pill with voice-reactive rings and live transcript alongside the click-through desktop target overlay." width="560">
+</p>
+
 A voice-first, Skydive-style floating companion pill for Windows (`companion.py`), plus a Windows shortcut prompt fix in `src/freefall/brain/prompt.py`.
 
 ## Added Features
