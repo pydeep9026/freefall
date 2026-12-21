@@ -546,10 +546,17 @@ class WarmBrainRunner:
         exec_backend = make_input_backend(live)
         executor = Executor(exec_backend, clock, killswitch, live=live)
         orig_execute = executor.execute
+        say_texts: list[str] = []
+        saw_answer = False
 
         def _exec_with_draw(cmd, frame=None):
+            nonlocal saw_answer
             res = orig_execute(cmd, frame)
+            if cmd.verb == "say" and cmd.args.get("text"):
+                say_texts.append(str(cmd.args["text"]).strip())
             if cmd.verb in ALL_DRAW_VERBS:
+                if cmd.verb in ("answer", "el_answer"):
+                    saw_answer = True
                 fw = int(frame.width) if frame is not None else 0
                 fh = int(frame.height) if frame is not None else 0
                 self.events.put(("draw_cmd", (cmd.verb, dict(cmd.args), fw, fh)))
@@ -599,33 +606,36 @@ class WarmBrainRunner:
             fast_path=self.cfg.risk_fast_path,
         )
 
-        brain = Brain(
-            provider=self.provider,
-            decider=self.decider,
-            ring=ring,
-            executor=executor,
-            gate=gate,
-            clock=clock,
-            telemetry=tele,
-            tasks=tasks,
-            killswitch=killswitch,
-            printer=out,
-            cursor=cursor_position,
-            ax_chain=None,
-            front_app=make_front_app() if live else None,
-            config=BrainConfig(
-                max_turns=self.cfg.turns_for("drive" if live else "dry-run"),
-                max_seconds=self.cfg.max_seconds,
-                max_tokens=self.cfg.max_tokens,
-                frames_per_turn=self.cfg.frames_per_turn,
-                app_response_timeout_s=self.cfg.app_response_timeout_s,
-                coordinate_space=self.cfg.coordinate_space,
-                language=self.cfg.stt_language,
-                dry_run=not live,
-                show_events=True,
-            ),
-        )
+        def _make_brain(prov) -> Brain:
+            b = Brain(
+                provider=prov,
+                decider=self.decider,
+                ring=ring,
+                executor=executor,
+                gate=gate,
+                clock=clock,
+                telemetry=tele,
+                tasks=tasks,
+                killswitch=killswitch,
+                printer=out,
+                cursor=cursor_position,
+                ax_chain=None,
+                front_app=make_front_app() if live else None,
+                config=BrainConfig(
+                    max_turns=self.cfg.turns_for("drive" if live else "dry-run"),
+                    max_seconds=self.cfg.max_seconds,
+                    max_tokens=self.cfg.max_tokens,
+                    frames_per_turn=self.cfg.frames_per_turn,
+                    app_response_timeout_s=self.cfg.app_response_timeout_s,
+                    coordinate_space=self.cfg.coordinate_space,
+                    language=self.cfg.stt_language,
+                    dry_run=not live,
+                    show_events=True,
+                ),
+            )
+            return b
 
+        brain = _make_brain(self.provider)
         executor.user_event_count = lambda: brain.takeovers
 
         def on_user_input(kind, keycode=None, at=None) -> None:
@@ -663,10 +673,53 @@ class WarmBrainRunner:
                     "and lines without text labels when sketching pictures or shapes. "
                     "Do NOT ask to open Paint or a drawing app. Compose the full drawing cleanly and finish with `done`.]"
                 )
+            answer_intent = bool(
+                re.search(
+                    r"\b(how\s+(?:much|many|long|old|far|fast)|what(?:'s|\s+is|\s+are)?|which|who|where|when|why|"
+                    r"check|tell\s+me|find\s+out|count|measure|read|usage|using|status|ram|memory|cpu|disk|"
+                    r"battery|temp|temperature|price|weather|time|percent)\b",
+                    lower_task,
+                )
+                or "?" in task_text
+            )
+            if answer_intent and not (draw_intent and not explicit_app):
+                run_prompt = (
+                    f"{task_text}\n\n"
+                    "[Overlay answer instructions: Perform any steps needed to get the requested information on screen "
+                    "(opening or switching apps if needed), read the exact values from the screenshot, and display the "
+                    'full answer clearly on screen using `answer "<clear answer with exact values>"` '
+                    'followed by `done "<same concise answer>"`.]'
+                )
             result = await brain.run(run_prompt)
-            if result.status == "done":
-                tasks.done(request.id)
+            if result.status == "error" and any(
+                k in (result.error or "") for k in ("UNAVAILABLE", "high demand", "overloaded", "503")
+            ):
+                fallback_spec = (
+                    "gemini:gemini-3.1-flash-lite"
+                    if "3.1-flash-lite" not in getattr(self.provider, "name", "")
+                    else self.cfg.provider
+                )
+                out(f"retrying with {fallback_spec} after transient provider error...")
+                await asyncio.sleep(0.4)
+                brain = _make_brain(get_provider(fallback_spec, self.cfg))
+                brain.user_idle = monitor.idle_for
+                brain.note_task_id = request.id
+                executor.user_event_count = lambda: brain.takeovers
+                result = await brain.run(run_prompt)
+            tasks.done(request.id)
             out(f"result: {result.status} after {result.turns} turn(s), {result.commands} command(s): {result.summary}")
+            self.events.put(
+                (
+                    "task_result",
+                    (
+                        result.status,
+                        result.summary or "",
+                        answer_intent,
+                        saw_answer,
+                        say_texts[-1] if say_texts else "",
+                    ),
+                )
+            )
             ok = {"done", "asked", "max_turns"} | ({"unverified"} if not live else set())
             code = 0 if result.status in ok else 1
         except Exception as exc:
@@ -864,10 +917,11 @@ class ScreenDrawOverlay:
         *,
         sw: int,
         sh: int,
-        anchor_center: bool = False,
+        anchor_mode: str = "nw",
         font_size: int = 10,
         max_w: int = 380,
     ) -> tuple[list[int], tuple[float, float, float, float]]:
+        anchor_tk = {"center": tk.CENTER, "n": tk.N}.get(anchor_mode, tk.NW)
         tid = self.canvas.create_text(
             int(round(x)),
             int(round(y)),
@@ -875,7 +929,7 @@ class ScreenDrawOverlay:
             fill="#f8fafc",
             font=("Segoe UI", font_size, "bold"),
             width=max_w,
-            anchor=tk.CENTER if anchor_center else tk.NW,
+            anchor=anchor_tk,
         )
         bx1, by1, bx2, by2 = self.canvas.bbox(tid) or (x, y, x + 60, y + 20)
         pad_x, pad_y = 10, 5
@@ -925,7 +979,7 @@ class ScreenDrawOverlay:
                 self._erase_box(ex1, ey1, ex2, ey2)
             return
 
-        obj_id = str(args["id"]) if args.get("id") is not None else None
+        obj_id = str(args["id"]) if args.get("id") is not None else ("answer_card" if verb == "answer" else None)
         if obj_id:
             self._delete_by_id(obj_id)
 
@@ -1076,7 +1130,7 @@ class ScreenDrawOverlay:
             if txt:
                 has_xy = "x" in args and "y" in args
                 ax = float(args["x"]) * sx if has_xy else sw / 2.0
-                ay = float(args["y"]) * sy if has_xy else 176.0
+                ay = float(args["y"]) * sy if has_xy else 168.0
                 p_items, p_box = self._draw_pill_label(
                     ax,
                     ay,
@@ -1084,9 +1138,9 @@ class ScreenDrawOverlay:
                     color,
                     sw=sw,
                     sh=sh,
-                    anchor_center=not has_xy,
+                    anchor_mode="nw" if has_xy else "n",
                     font_size=11,
-                    max_w=480,
+                    max_w=540,
                 )
                 items.extend(p_items)
                 bboxes.append(p_box)
@@ -1104,7 +1158,8 @@ class ScreenDrawOverlay:
         self.win.lift()
         if not keep:
             self._cancel_timer()
-            self._ephemeral_after = self.root.after(15000, self._clear_ephemeral)
+            fade_ms = 25000 if verb == "answer" else 15000
+            self._ephemeral_after = self.root.after(fade_ms, self._clear_ephemeral)
 
 
 class SkydiveCompanion:
@@ -1519,9 +1574,14 @@ class SkydiveCompanion:
             elif sm := SCROLL_RE.search(evs):
                 self.overlay.show_at(float(sm.group(1)), float(sm.group(2)), self.last_cmd_label, live)
         elif m := SAY_RE.match(line):
-            self.sub_text = m.group(1)[:54]
+            say_msg = m.group(1).strip()
+            self.sub_text = say_msg[:54]
+            if say_msg:
+                self.draw_overlay.handle_command("answer", {"id": "answer_card", "text": say_msg}, 0, 0)
         elif m := RESULT_RE.match(line):
-            self.sub_text = m.group(1)[:54]
+            raw_res = m.group(1).strip()
+            summary_part = raw_res.split(": ", 1)[-1].strip() if ": " in raw_res else raw_res
+            self.sub_text = summary_part[:54]
         elif "KILL SWITCH: Esc x2" in line:
             self.always_on = False
         elif "interrupted: waiting for the user" in line:
@@ -1641,7 +1701,19 @@ class SkydiveCompanion:
                         self._trigger_error("Speech error", str(payload))
                 elif kind == "task_start":
                     text, stt_ms = payload  # type: ignore[misc]
+                    self.draw_overlay.handle_command("erase", {"id": "answer_card"}, 0, 0)
                     self._set_state("thinking", "Thinking", f'"{str(text)[:36]}" ({stt_ms} ms)')
+                elif kind == "task_result":
+                    status, summary, is_question, saw_answer, last_say = payload  # type: ignore[misc]
+                    clean_summary = str(summary or "").strip()
+                    if clean_summary:
+                        self.sub_text = clean_summary[:54]
+                    if not saw_answer:
+                        card_text = str(last_say or "").strip() or (
+                            clean_summary if (is_question and clean_summary and status == "done") else ""
+                        )
+                        if card_text:
+                            self.draw_overlay.handle_command("answer", {"id": "answer_card", "text": card_text}, 0, 0)
                 elif kind == "line":
                     self._handle_line(str(payload))
                 elif kind == "draw_cmd":
