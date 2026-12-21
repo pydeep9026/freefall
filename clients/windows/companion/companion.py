@@ -120,6 +120,164 @@ def make_click_through(widget: tk.Misc) -> None:
         pass
 
 
+_APP_ALIASES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("google chrome", "chrome"), ("chrome.exe", "google chrome")),
+    (("microsoft edge", "edge"), ("msedge.exe", "microsoft edge")),
+    (("firefox",), ("firefox.exe", "firefox")),
+    (("anti-gravity", "anti gravity", "antigravity"), ("antigravity.exe", "antigravity")),
+    (("spotify",), ("spotify.exe", "spotify")),
+    (("task manager", "taskmanager"), ("taskmgr.exe", "task manager")),
+    (("file explorer", "explorer"), ("explorer.exe", "file explorer")),
+    (("visual studio code", "vs code", "vscode"), ("code.exe", "visual studio code")),
+    (("windows terminal", "terminal", "powershell"), ("windowsterminal.exe", "powershell.exe", "cmd.exe")),
+    (("notepad",), ("notepad.exe", "notepad")),
+    (("settings",), ("systemsettings.exe", "settings")),
+    (("discord",), ("discord.exe", "discord")),
+    (("slack",), ("slack.exe", "slack")),
+    (("microsoft teams", "teams"), ("ms-teams.exe", "teams.exe")),
+    (("whatsapp",), ("whatsapp.exe", "whatsapp")),
+)
+
+_SKIP_PROCS = frozenset(
+    {
+        "textinputhost.exe",
+        "shellexperiencehost.exe",
+        "searchhost.exe",
+        "startmenuexperiencehost.exe",
+        "lockapp.exe",
+    }
+)
+
+
+def _list_open_windows() -> list[tuple[int, str, str]]:
+    """Return [(hwnd, proc_name, title)] in Z-order for visible top-level user windows."""
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.user32 and ctypes.windll.kernel32
+    try:
+        dwmapi = ctypes.windll.dwmapi
+    except Exception:
+        dwmapi = None
+    self_pid = os.getpid()
+    windows: list[tuple[int, str, str]] = []
+
+    @ctypes.WINFUNCTYPE(ctypes.wintypes.BOOL, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
+    def _cb(hwnd: int, _lp: int) -> bool:
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        if user32.GetWindow(hwnd, 4):  # GW_OWNER
+            return True
+        ex_style = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+        if ex_style & 0x00000080:  # WS_EX_TOOLWINDOW
+            return True
+        if dwmapi is not None and not user32.IsIconic(hwnd):
+            cloaked = ctypes.c_int(0)
+            if dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0:
+                if cloaked.value != 0:
+                    return True
+        tlen = user32.GetWindowTextLengthW(hwnd)
+        if tlen <= 0:
+            return True
+        tbuf = ctypes.create_unicode_buffer(tlen + 1)
+        user32.GetWindowTextW(hwnd, tbuf, tlen + 1)
+        title = tbuf.value.strip()
+        if not title:
+            return True
+        pid = ctypes.wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == self_pid:
+            return True
+        proc_name = ""
+        hproc = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if hproc:
+            try:
+                pbuf = ctypes.create_unicode_buffer(512)
+                psz = ctypes.wintypes.DWORD(512)
+                if kernel32.QueryFullProcessImageNameW(hproc, 0, pbuf, ctypes.byref(psz)):
+                    proc_name = pbuf.value.rsplit("\\", 1)[-1]
+            finally:
+                kernel32.CloseHandle(hproc)
+        if proc_name.lower() in _SKIP_PROCS:
+            return True
+        windows.append((int(hwnd), proc_name, title))
+        return True
+
+    user32.EnumWindows(_cb, 0)
+    return windows
+
+
+def _match_existing_window(
+    task_text: str, windows: list[tuple[int, str, str]]
+) -> tuple[int, str, str] | None:
+    lower = task_text.lower()
+    if re.search(r"\b(new\s+(?:\w+\s+){0,2}(?:tab|window)|incognito|private)\b", lower):
+        return None
+    if not re.search(r"\b(open|switch(?:\s+to)?|go\s+to|focus|show|bring\s+up|launch)\b", lower):
+        return None
+
+    # 1. Alias match (e.g. Chrome, Anti-Gravity, Spotify, Task Manager)
+    for keywords, targets in _APP_ALIASES:
+        if any(re.search(rf"\b{re.escape(k)}\b", lower) for k in keywords):
+            matches = [
+                w
+                for w in windows
+                if w[1].lower() in targets or any(t in w[2].lower() for t in targets if not t.endswith(".exe"))
+            ]
+            if matches:
+                # Prefer a window whose title mentions another target word (e.g. "youtube"), else avoid "New Tab"
+                non_new_tab = [w for w in matches if not w[2].lower().startswith("new tab")]
+                pool = non_new_tab or matches
+                for w in pool:
+                    words = [t for t in re.findall(r"[a-z0-9]{4,}", lower) if t not in {"open", "chrome", "edge", "window", "with", "into", "from"}]
+                    if any(wd in w[2].lower() for wd in words):
+                        return w
+                return pool[0]
+
+    # 2. Direct process-stem or title match (e.g. "open youtube", "open steam", "open vlc")
+    stop = {"open", "switch", "focus", "show", "bring", "launch", "please", "could", "would", "existing", "window", "already", "with"}
+    tokens = [t for t in re.findall(r"[a-z0-9]{4,}", lower) if t not in stop]
+    for tok in tokens:
+        for w in windows:
+            stem = w[1].lower().removesuffix(".exe")
+            if tok == stem or (len(tok) >= 4 and tok in w[2].lower()):
+                return w
+
+    # 3. Web destination asked without naming the browser -> focus existing browser if running
+    if re.search(r"\b(youtube|netflix|gmail|github|chatgpt|reddit|google|amazon)\b|\.(?:com|org|io|net|ai)\b", lower):
+        for w in windows:
+            if w[1].lower() in ("chrome.exe", "msedge.exe", "firefox.exe"):
+                if not w[2].lower().startswith("new tab"):
+                    return w
+        for w in windows:
+            if w[1].lower() in ("chrome.exe", "msedge.exe", "firefox.exe"):
+                return w
+    return None
+
+
+def _focus_hwnd(hwnd: int) -> bool:
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    try:
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        fg = user32.GetForegroundWindow()
+        if fg == hwnd:
+            return True
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        cur_tid = kernel32.GetCurrentThreadId()
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(fg_tid, cur_tid, False)
+        return user32.GetForegroundWindow() == hwnd
+    except Exception:
+        return False
+
+
 def list_input_devices() -> list[tuple[int, str]]:
     try:
         hostapis = sd.query_hostapis()
@@ -569,6 +727,15 @@ class WarmBrainRunner:
             killswitch.trigger("screen capture failed")
             loop.call_soon_threadsafe(executor.release_all)
 
+        open_windows = _list_open_windows()
+        matched_win = _match_existing_window(task_text, open_windows)
+        focused_existing: tuple[int, str, str] | None = None
+        if live and matched_win is not None:
+            _focus_hwnd(matched_win[0])
+            await asyncio.sleep(0.15)
+            focused_existing = matched_win
+            out(f"focused existing window: {matched_win[1]} ({matched_win[2][:50]})")
+
         ring = FrameRing(self.cfg.ring_size)
         capturer = Capturer(
             self.backend,
@@ -656,6 +823,7 @@ class WarmBrainRunner:
             brain.note_task_id = request.id
             run_prompt = task_text
             lower_task = task_text.lower()
+            extra_hints: list[str] = []
             draw_intent = any(
                 w in lower_task
                 for w in ("draw", "sketch", "doodle", "annotate", "highlight", "circle", "arrow")
@@ -665,8 +833,7 @@ class WarmBrainRunner:
                 for app in ("paint", "mspaint", "photoshop", "figma", "gimp", "krita", "canva", "excalidraw", "whiteboard")
             )
             if draw_intent and not explicit_app:
-                run_prompt = (
-                    f"{task_text}\n\n"
+                extra_hints.append(
                     "[Overlay drawing instructions: Draw directly on the screen overlay using your "
                     "draw commands (stroke, pen, circle, ellipse, line, arrow, box, clear) "
                     "with normalized 0-1000 coordinates. Prefer smooth strokes, circles, ellipses, "
@@ -683,13 +850,34 @@ class WarmBrainRunner:
                 or "?" in task_text
             )
             if answer_intent and not (draw_intent and not explicit_app):
-                run_prompt = (
-                    f"{task_text}\n\n"
+                extra_hints.append(
                     "[Overlay answer instructions: Perform any steps needed to get the requested information on screen "
                     "(opening or switching apps if needed), read the exact values from the screenshot, and display the "
                     'full answer clearly on screen using `answer "<clear answer with exact values>"` '
                     'followed by `done "<same concise answer>"`.]'
                 )
+            if not re.search(r"\b(new\s+(?:\w+\s+){0,2}(?:tab|window)|incognito|private)\b", lower_task):
+                if focused_existing is not None:
+                    extra_hints.append(
+                        f'[Existing window rule: "{focused_existing[2][:60]}" ({focused_existing[1]}) is ALREADY open '
+                        "and was just brought to the front. NEVER use `press win` or launch another copy/window of it. "
+                        'If opening this app was the whole task, reply `done "Focused existing window."` right away. '
+                        "If opening a website or page inside a browser, check the visible tabs at the top first and click "
+                        "an existing matching tab instead of opening a new tab (`ctrl+t`).]"
+                    )
+                elif open_windows and re.search(
+                    r"\b(open|switch|go\s+to|focus|show|launch|youtube|netflix|gmail|github|chatgpt|chrome|spotify|antigravity)\b",
+                    lower_task,
+                ):
+                    win_list = ", ".join(f"{w[1]}: {w[2][:32]}" for w in open_windows[:8])
+                    extra_hints.append(
+                        f"[Existing window & tab rule: Open windows right now: {win_list}. "
+                        "If the requested app is already open or visible on the taskbar, click/switch to its existing window "
+                        "instead of using `press win` to launch a duplicate instance. Inside a browser, check the visible tab bar "
+                        "first and click an existing matching tab instead of pressing `ctrl+t`.]"
+                    )
+            if extra_hints:
+                run_prompt = task_text + "\n\n" + "\n".join(extra_hints)
             result = await brain.run(run_prompt)
             if result.status == "error" and any(
                 k in (result.error or "") for k in ("UNAVAILABLE", "high demand", "overloaded", "503")
